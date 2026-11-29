@@ -9,7 +9,7 @@ const DEFAULT_TRENDING_MAX = 20;
 const DEFAULT_FEED_LIMIT = 30;
 const DEFAULT_MAX_TRACKS_PER_RUN = 5;
 const DEFAULT_FIRST_RUN_TRACKS = 10;
-const TARGET_INTERACTIONS = 20;
+const TARGET_INTERACTIONS = 10; // accounts that fav + repost each track (was 20)
 const FOCUS_DEFAULT_TARGET = 200;
 const DEFAULT_COMMENTS_PER_TRACK = 5;
 const FEED_TRACK_MAX_AGE_MS = 24 * 3600 * 1000;
@@ -169,6 +169,16 @@ const CFG = {
   commentsPerTrack: Number(process.env.COMMENTS_PER_TRACK || DEFAULT_COMMENTS_PER_TRACK),
   focusMaxTracks: Number(process.env.FOCUS_MAX_TRACKS || 0),
   streamDurationMs: Number(process.env.STREAM_DURATION_SECONDS || 30) * 1000, // used only for the stream= hint
+  // Newest-tracks discovery (/tracks/latest) — replaces the user feed in no-param mode
+  latestPages: Number(process.env.LATEST_PAGES || 4),                     // pages of /tracks/latest to scan (stops early once past the age window)
+  // Quality gate on the track owner (filters out bot/spam accounts)
+  requireVerified: process.env.REQUIRE_VERIFIED !== '0',                  // quality gate on/off (REQUIRE_VERIFIED=0 disables it)
+  qualityMinFollowers: Number(process.env.QUALITY_MIN_FOLLOWERS ?? 50),   // verified artists always pass; others need >= N followers
+  latestLimit: Number(process.env.LATEST_LIMIT || 50),                    // newest tracks pulled from /tracks/latest
+  exploreRetries: Number(process.env.EXPLORE_RETRIES || 4),                // attempts per cycle before the normal backoff kicks in
+  exploreRetryWaitMs: Number(process.env.EXPLORE_RETRY_WAIT_SECONDS || 10) * 1000,
+  exploreMaxAgeMs: Number(process.env.EXPLORE_MAX_AGE_MINUTES || 5) * 60000,
+  exploreTrackCount: Number(process.env.EXPLORE_TRACK_COUNT || 5),        // tracks engaged per cycle
   _feedTarget: null,
 };
 
@@ -752,6 +762,75 @@ async function fetchFeed(userId, limit = CFG.feedLimit) {
   return audiusGet(path, 'feed', CFG.feedTimeoutMs);
 }
 
+// Newest tracks from ALL users. Source: /v1/tracks/latest (all users, newest first, no genre needed).
+// On failure it waits and retries. The filter applies: younger than exploreMaxAgeMs, 0 favorites, 0 reposts, publicly streamable.
+function isQualityOwner(user) {
+  if (!user) return false;
+  if (!CFG.requireVerified) return true;
+  if (user.is_verified === true) return true;
+  return Number(user.follower_count || 0) >= CFG.qualityMinFollowers;
+}
+
+function pickFreshTracks(list) {
+  const now = Date.now();
+  const seen = new Map();
+  for (const t of list) {
+    if (t && t.id && !seen.has(String(t.id))) seen.set(String(t.id), t);
+  }
+  let rejectedOwner = 0;
+  const fresh = [...seen.values()].filter(t => {
+    const created = Date.parse(t.created_at || '');
+    if (!Number.isFinite(created)) return false;
+    const age = now - created;
+    if (age < 0 || age > CFG.exploreMaxAgeMs) return false;       // too old, or scheduled for the future
+    if (t.is_unlisted || t.is_delete || t.is_available === false) return false;
+    if (t.is_stream_gated || t.stream_conditions) return false;   // premium / gated: can't be engaged normally
+    if (Number(t.favorite_count || 0) !== 0 || Number(t.repost_count || 0) !== 0) return false;
+    if (!isQualityOwner(t.user)) { rejectedOwner++; return false; }
+    return true;
+  }).sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+  return { unique: seen.size, fresh, rejectedOwner };
+}
+
+const toTrack = t => ({ id: String(t.id), user: t.user || {}, title: t.title || '', created_at: t.created_at || null });
+
+async function fetchLatestTracks() {
+  const all = [];
+  for (let page = 0; page < CFG.latestPages; page++) {
+    let list;
+    try {
+      list = await audiusGet(`/v1/tracks/latest?limit=${CFG.latestLimit}&offset=${page * CFG.latestLimit}&app_name=tastemaker`, 'latest tracks', CFG.feedTimeoutMs);
+    } catch (e) {
+      if (page === 0) throw e;          // first page failing = real failure (caller waits and retries)
+      break;                            // later page failing: use what we have
+    }
+    if (!Array.isArray(list)) { if (page === 0) throw new Error('unexpected /tracks/latest response'); break; }
+    all.push(...list);
+    // newest-first: once a whole page is past the age window, older pages cannot qualify
+    const oldest = list.length ? Date.parse(list[list.length - 1].created_at || '') : NaN;
+    if (list.length < CFG.latestLimit || (Number.isFinite(oldest) && Date.now() - oldest > CFG.exploreMaxAgeMs)) break;
+  }
+  return all;
+}
+
+async function fetchExploreTracks() {
+  let list;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      list = await fetchLatestTracks();
+      break;
+    } catch (e) {
+      if (attempt >= CFG.exploreRetries) throw e;
+      log(`[!] Explore: /tracks/latest failed (${errMsg(e).slice(0, 60)}); waiting ${Math.round(CFG.exploreRetryWaitMs * attempt / 1000)}s, retry ${attempt}/${CFG.exploreRetries - 1}.`);
+      await sleep(CFG.exploreRetryWaitMs * attempt);
+    }
+  }
+  const { unique, fresh, rejectedOwner } = pickFreshTracks(list);
+  log(`[*] Explore: ${unique} unique track(s) → ${fresh.length} qualify (under ${Math.round(CFG.exploreMaxAgeMs / 60000)}m old, no fav/repost` +
+      `${CFG.requireVerified ? `, verified or ${CFG.qualityMinFollowers}+ followers` : ''}); ${rejectedOwner} skipped (low-follower, unverified).`);
+  return fresh.slice(0, CFG.exploreTrackCount).map(toTrack);
+}
+
 async function fetchUserByHandle(handle) {
   const data = await audiusGet(`/v1/users/handle/${encodeURIComponent(handle)}?app_name=tastemaker`, 'user lookup', CFG.callTimeoutMs);
   const user = Array.isArray(data) ? data[0] : data;
@@ -1006,10 +1085,10 @@ async function delegateStreams(focus, tracks) {
       target: focus.streamTarget,
       excludeUser: focus.excludeUser || null,
     });
-    return result && result.status;
+    return result || null;   // { status, tracks: { [id]: { count, target, done } } }
   } catch (e) {
     log(`[!] Focus: stream step failed: ${errMsg(e).slice(0, 100)}`);
-    return 'ERROR';
+    return { status: 'ERROR' };
   }
 }
 
@@ -1113,18 +1192,16 @@ async function doFeedInteract(sb, ctx, state, pool, primary, focus) {
       }
     }
   } else {
-    let feedItems;
     try {
-      feedItems = await fetchFeed(primary.user_id, CFG.feedLimit);
+      tracks = await fetchExploreTracks();
     } catch (e) {
       const backoff = recordFeedFailure(state);
       await saveState(sb, ctx, state);
-      log(`[!] Feed fetch failed (attempt ${state.feed_fail_count}, retry in ${Math.round(backoff / 1000)}s): ${errMsg(e).slice(0, 60)}`);
+      log(`[!] Explore fetch failed (attempt ${state.feed_fail_count}, retry in ${Math.round(backoff / 1000)}s): ${errMsg(e).slice(0, 60)}`);
       return;
     }
     recordFeedSuccess(state);
-    tracks = extractTracks(feedItems);
-    trackSource = 'feed';
+    trackSource = 'explore (newest)';
   }
 
   if (!tracks.length) {
@@ -1320,13 +1397,26 @@ async function doFeedInteract(sb, ctx, state, pool, primary, focus) {
     const strBatch = readyForDelegation.filter(t => state.fed_tracks[t.id]?.streams_done !== true);
     if (strBatch.length) {
       log(`[*] Focus: handing ${strBatch.length} track(s) to stream.js (target ${focus.streamTarget} streams per track).`);
-      const strStatus = await delegateStreams(focus, strBatch);
+      const strResult = await delegateStreams(focus, strBatch);
+      const strStatus = strResult && strResult.status;
       if (strStatus === 'LOCKED') {
         log('[!] Focus: stream lock held by another run; skipping stream step this cycle.');
-      } else if (strStatus === 'OK') {
+      } else if (strResult && strStatus) {
+        // stream.js reports per-track progress. A track is done only when it really reached the target;
+        // COMPLETED / ALREADY_COMPLETED / OK without per-track info means every handed-over track is done.
+        const allDone = ['COMPLETED', 'ALREADY_COMPLETED', 'OK'].includes(strStatus);
+        const doneIds = [];
+        const partial = [];
         for (const t of strBatch) {
-          if (!state.fed_tracks[t.id]) {
-            state.fed_tracks[t.id] = {
+          const info = strResult.tracks && strResult.tracks[String(t.id)];
+          const isDone = info ? info.done === true : allDone;
+          if (isDone) doneIds.push(t.id);
+          else if (info) partial.push(`${String(t.id).slice(0, 6)} ${info.count}/${info.target}`);
+        }
+        for (const id of doneIds) {
+          if (!state.fed_tracks[id]) {
+            const t = strBatch.find(x => x.id === id) || {};
+            state.fed_tracks[id] = {
               seen_at: new Date().toISOString(),
               favorited_by: [],
               reposted_by: [],
@@ -1334,12 +1424,11 @@ async function doFeedInteract(sb, ctx, state, pool, primary, focus) {
               focus: true,
             };
           }
-          state.fed_tracks[t.id].streams_done = true;
+          state.fed_tracks[id].streams_done = true;
         }
-        await saveState(sb, ctx, state);
-        log(`[*] Focus: stream step OK (${strBatch.length} track(s) marked done).`);
-      } else if (strStatus) {
-        log(`[*] Focus: stream step ${strStatus}.`);
+        if (doneIds.length) await saveState(sb, ctx, state);
+        log(`[*] Focus: stream step ${strStatus}: ${doneIds.length}/${strBatch.length} track(s) marked done` +
+            `${partial.length ? `; still in progress (resumes next cycle): ${partial.join(', ')}` : ''}.`);
       }
     }
   }
@@ -1395,7 +1484,7 @@ async function runTastemaker({ now = new Date(), focus = null } = {}) {
 
     if (!focus && shouldSkipFeed(state)) {
       const remain = Math.round((Date.parse(state.feed_retry_at) - Date.now()) / 1000);
-      log(`[*] Feed backoff active (${remain}s remaining, ${state.feed_fail_count} consecutive failures). Skipping feed.`);
+      log(`[*] Explore backoff active (${remain}s remaining, ${state.feed_fail_count} consecutive failures). Skipping explore.`);
     } else {
       await doFeedInteract(sb, ctx, state, pool, primary, focus);
     }
