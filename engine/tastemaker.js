@@ -1,6 +1,45 @@
 #!/usr/bin/env node
 'use strict';
 
+// ============ PLAIN CLI SETTINGS ============
+// Settings that used to need environment variables can be passed as plain arguments, in any order:
+//   node tastemaker.js handle=illpetill old=5 target=0 stream=5k comments=0 minutes=120
+//   comments=N  -> COMMENTS_PER_TRACK   (0 = no comments)
+//   max=N       -> FOCUS_MAX_TRACKS     (cap on tracks engaged in focus mode, 0 = no cap)
+//   batch=N     -> STREAM_BATCH_SIZE    (streams per track per batch, default 500)
+//   minutes=N   -> MAX_RUN_MINUTES      (stop a stream run after N minutes, 0 = no limit)
+//   interval=N  -> LOOP_INTERVAL_SECONDS
+//   followers=N -> QUALITY_MIN_FOLLOWERS
+// Raw env names also work as arguments (e.g. COMMENTS_PER_TRACK=0). Arguments override real env vars.
+// (handle=, old=, target= and stream= are parsed further down, as before.)
+{
+  const ALIASES = {
+    comments:  { env: 'COMMENTS_PER_TRACK',    min: 0 },
+    max:       { env: 'FOCUS_MAX_TRACKS',      min: 0 },
+    batch:     { env: 'STREAM_BATCH_SIZE',     min: 1 },
+    minutes:   { env: 'MAX_RUN_MINUTES',       min: 0 },
+    interval:  { env: 'LOOP_INTERVAL_SECONDS', min: 1 },
+    followers: { env: 'QUALITY_MIN_FOLLOWERS', min: 0 },
+  };
+  for (const arg of process.argv.slice(2)) {
+    const i = arg.indexOf('=');
+    if (i < 1) continue;
+    const key = arg.slice(0, i);
+    const val = arg.slice(i + 1).trim();
+    const alias = ALIASES[key.toLowerCase()];
+    if (alias) {
+      const n = Number(val);
+      if (val === '' || !Number.isFinite(n) || n < alias.min) {
+        console.log(`[!] Ignoring invalid ${key}=${val} (must be a number >= ${alias.min}).`);
+        continue;
+      }
+      process.env[alias.env] = String(n);
+    } else if (/^[A-Z][A-Z0-9_]*$/.test(key)) {
+      process.env[key] = val;   // raw env-style setting
+    }
+  }
+}
+
 // ============ CONSTANTS ============
 const DEFAULT_TRENDING_HOURS = 5;
 const DEFAULT_HELPER_COUNT = 50;
