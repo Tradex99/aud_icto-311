@@ -171,7 +171,7 @@ const CFG = {
   groupATopMin: Number(process.env.GROUP_A_TOP_MIN || 5),
   previousWeekPerRun: Number(process.env.PREVIOUS_WEEK_STREAMS_PER_RUN || 100),
   // Custom (tastemaker stream=) runs: streams per track per batch. A target is worked off in batches of this size.
-  batchSize: Math.max(1, Number(process.env.STREAM_BATCH_SIZE || 500)),
+  batchSize: Math.max(1, Number(process.env.STREAM_BATCH_SIZE || 100)),
 };
 
 const TRACK_ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
@@ -1108,7 +1108,7 @@ async function runStream({ now = new Date() } = {}) {
 //   runStreams({ tracks: [{ id, title }], target: 5000 })
 //   runStreams({ tracks: [...], target: 5000, excludeUser: 'user-id-to-exclude' })
 //
-// The target is worked off in BATCHES of CFG.batchSize (default 500) streams per track. Each batch is one
+// The target is worked off in BATCHES of CFG.batchSize (default 100) streams per track. Each batch is one
 // custom run slot. Progress is always derived from the successful streams actually recorded, so:
 //   - completed streams are never repeated (a rerun resumes from the recorded total),
 //   - failed attempts simply stay in "remaining" and are retried by the next batch,
