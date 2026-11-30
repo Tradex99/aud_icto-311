@@ -6,7 +6,7 @@
 //   node tastemaker.js handle=illpetill old=5 target=0 stream=5k comments=0 minutes=120
 //   comments=N  -> COMMENTS_PER_TRACK   (0 = no comments)
 //   max=N       -> FOCUS_MAX_TRACKS     (cap on tracks engaged in focus mode, 0 = no cap)
-//   batch=N     -> STREAM_BATCH_SIZE    (streams per track per batch, default 500)
+//   batch=N     -> STREAM_BATCH_SIZE    (streams per track per batch, default 100)
 //   minutes=N   -> MAX_RUN_MINUTES      (stop a stream run after N minutes, 0 = no limit)
 //   interval=N  -> LOOP_INTERVAL_SECONDS
 //   followers=N -> QUALITY_MIN_FOLLOWERS
