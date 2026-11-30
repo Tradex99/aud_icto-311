@@ -78,7 +78,7 @@ jobs:
           date -u
 
           timeout --signal=TERM --kill-after=60s 335m \
-            python3 -u main.py tastemaker.js handle=illpetill old=5 target=0 stream=5000 comments=0
+            python3 -u main.py tastemaker.js handle=illpetill old=48 target=0 stream=100 comments=0
 
           echo "Audius monitor finished."
           date -u
